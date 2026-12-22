@@ -115,7 +115,7 @@ migration.
 
 ## Local checks
 
-Install Terraform, `yq` v4, `jq` and `rg`, then run:
+Install Terraform, `yq` v4 and `jq`, then run:
 
 ```bash
 git diff --check

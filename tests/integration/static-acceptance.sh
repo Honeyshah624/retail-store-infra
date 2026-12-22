@@ -5,7 +5,7 @@ set -euo pipefail
 
 fail() { echo "Acceptance check failed: $*" >&2; exit 1; }
 
-for tool in yq jq rg terraform; do
+for tool in yq jq grep terraform; do
   command -v "$tool" >/dev/null || fail "$tool is required"
 done
 
@@ -33,11 +33,11 @@ grep -Fq 'Verify ephemeral infrastructure cleanup' .github/workflows/infrastruct
 grep -Fq 'ARC_GITHUB_CONFIG_URL: ${{ vars.ARC_TARGET_REPOSITORY }}' .github/workflows/reusable-arc.yml || fail "ARC target application repository missing"
 grep -Fq 'Application namespace' .github/workflows/reusable-arc.yml || fail "application removal safety check missing"
 grep -Fq 'Detect current GitHub runner public CIDR' .github/workflows/reusable-terraform.yml || fail "GitHub runner CIDR detection missing"
-if rg -n 'runner_public_cidr:[[:space:]]*""' .github/workflows; then
+if grep -R -n -E 'runner_public_cidr:[[:space:]]*""' .github/workflows; then
   fail "empty runner CIDR input remains"
 fi
 
-if rg -n 'arc-smoke\.yml|retail-application\.yml|GH_REPOSITORY|GH_TOKEN' scripts/drain-runners.sh; then
+if grep -n -E 'arc-smoke\.yml|retail-application\.yml|GH_REPOSITORY|GH_TOKEN' scripts/drain-runners.sh; then
   fail "single-repository workflow cancellation remains in runner drain"
 fi
 grep -Fq 'central orchestrator' scripts/drain-runners.sh || fail "safe runner drain timeout guidance missing"
@@ -49,10 +49,17 @@ grep -Fq 'block_storage' terraform/modules/eks/main.tf || fail "Auto Mode storag
 grep -Fq 'elastic_load_balancing' terraform/modules/eks/main.tf || fail "Auto Mode load balancing missing"
 grep -Fq 'min_runners: 0' config/dev.yaml || fail "zero-idle ARC setting missing"
 
-if rg -n 'id-token:|role-to-assume:|aws_iam_openid_connect_provider' . --glob '!tests/integration/static-acceptance.sh'; then
+if grep -R -n -E \
+  --exclude=static-acceptance.sh \
+  --exclude-dir=.git \
+  --exclude-dir=.terraform \
+  'id-token:|role-to-assume:|aws_iam_openid_connect_provider' .; then
   fail "OIDC configuration is forbidden"
 fi
-if rg -n 'AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|BEGIN (RSA )?PRIVATE KEY' .; then
+if grep -R -n -E \
+  --exclude-dir=.git \
+  --exclude-dir=.terraform \
+  'AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|BEGIN (RSA )?PRIVATE KEY' .; then
   fail "credential-like material found"
 fi
 
