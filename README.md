@@ -1,77 +1,130 @@
-# On-demand EKS Auto Mode with GitHub ARC
+# Retail Store Infrastructure
 
-This repository provisions a cost-conscious Amazon EKS Auto Mode environment at 08:00 IST on weekdays, deploys GitHub Actions Runner Controller (ARC), runs the retail-store application CI/CD on ephemeral ARC runners, and removes the environment at 21:00 IST. Manual create/destroy is supported. AWS authentication uses repository access-key secrets only; the solution creates no GitHub OIDC provider, trust policy, or `id-token` permission.
+This repository owns the AWS infrastructure layer for the retail-store
+environment. It provisions the persistent Terraform resources, creates and
+destroys the ephemeral EKS Auto Mode environment, and installs or removes
+GitHub Actions Runner Controller (ARC).
 
-## What is implemented
+It does not schedule the daily lifecycle or build/deploy the application.
 
-- Independent S3 states for persistent and ephemeral resources, using Terraform native S3 lockfiles.
-- Persistent encrypted ECR repositories, lifecycle-state SSM parameter, atomic DynamoDB lease table, attachable automation IAM policies, and optional persistent VPC.
-- Ephemeral VPC/NAT (or persistent/existing networking), EKS cluster/node IAM, API access entries, security group, and EKS Auto Mode compute/storage/load balancing.
-- Resilient weekday retry windows with five-minute opportunities, idempotent state guards, guarded delayed runs, manual lifecycle dispatch, environment concurrency, account validation, plan/apply workflow reuse, and post-run summaries.
-- Official ARC controller and runner-scale-set charts using a GitHub App. The POC defaults to zero idle runners and Docker-in-Docker mode.
-- Local ARC smoke and five-service test/build/push/deploy/smoke workflows that consume the official `aws-containers/retail-store-sample-app` repository at an immutable commit.
-- Ordered runner drain, workload/LB/PVC cleanup, ARC uninstall, Terraform destroy, and ownership-scoped verification helpers.
+## Three-repository architecture
+
+| Repository | Responsibility |
+|---|---|
+| `retail-store-orchestrator` | Weekday schedule, lifecycle state/lock, cross-repository dispatch and result monitoring |
+| `retail-store-infra` | Terraform, EKS Auto Mode, networking, ECR/IAM policy resources, ARC install/uninstall and destroy verification |
+| `retail-store-app` | Application test/build/push/deploy, smoke test and application undeploy |
+
+Creation order:
+
+```text
+orchestrator -> infrastructure create -> Terraform apply -> ARC install
+             -> application deploy -> smoke test -> ONLINE
+```
+
+Destruction order:
+
+```text
+orchestrator -> stop/wait for application jobs -> application undeploy
+             -> infrastructure destroy -> verify application namespace absent
+             -> drain/uninstall ARC -> Terraform destroy -> verify AWS cleanup
+             -> OFFLINE
+```
 
 ## Repository map
 
 | Path | Purpose |
 |---|---|
-| `terraform/bootstrap/backend` | One-time protected S3 backend creation |
-| `terraform/environments/dev/persistent` | ECR, coordination, policies, optional shared VPC |
-| `terraform/environments/dev/ephemeral` | Daily EKS Auto Mode and optional daily VPC |
-| `terraform/modules` | Reusable ownership-focused modules |
-| `.github/workflows` | Validation, bootstrap, reusable Terraform/ARC, and lifecycle orchestration |
-| `scripts` | Config, locking, ARC, application validation, cleanup, and verification |
-| `config/dev.yaml` | Non-secret environment source of truth |
+| `terraform/bootstrap/backend` | One-time protected S3 Terraform backend creation |
+| `terraform/environments/dev/persistent` | Persistent ECR, coordination resources, policies and optional shared networking |
+| `terraform/environments/dev/ephemeral` | Daily EKS Auto Mode cluster and optional daily VPC |
+| `terraform/modules` | Reusable Terraform modules |
+| `config/dev.yaml` | Non-secret infrastructure and ARC configuration |
+| `helm/arc` | ARC controller and runner scale-set Helm values |
+| `scripts` | Terraform variable generation, ARC lifecycle and destroy verification |
+| `.github/workflows/reusable-terraform.yml` | Reusable Terraform apply/destroy implementation |
+| `.github/workflows/reusable-arc.yml` | Reusable ARC install/uninstall implementation |
+| `.github/workflows/infrastructure-create.yml` | Child workflow called by the orchestrator for create |
+| `.github/workflows/infrastructure-destroy.yml` | Child workflow called by the orchestrator for destroy |
 
-## Required GitHub configuration
+## Create workflow
 
-Create one protected `dev` Environment in this repository. Store both IAM users' access keys there with separate names:
+`infrastructure-create.yml` performs these operations in order:
 
-- `INFRA_AWS_ACCESS_KEY_ID`, `INFRA_AWS_SECRET_ACCESS_KEY`
-- `APP_AWS_ACCESS_KEY_ID`, `APP_AWS_SECRET_ACCESS_KEY`
-- `GH_APP_PRIVATE_KEY` (`dev` only)
+1. Detect the current GitHub-hosted runner public `/32` CIDR.
+2. Generate Terraform variables from `config/dev.yaml`.
+3. Apply the ephemeral Terraform root.
+4. Install the ARC controller and runner scale set with Helm.
+5. Validate the ARC installation.
 
-Set these variables in the infrastructure repository:
+ARC is configured for the `retail-store-app` repository through the
+`ARC_TARGET_REPOSITORY` GitHub Environment variable.
 
-- `AWS_REGION`, `AWS_ACCOUNT_ID`, `TF_STATE_BUCKET`
-- `APP_AWS_PRINCIPAL_ARN` (dedicated application IAM user ARN)
-- `GH_APP_ID`, `GH_APP_INSTALLATION_ID`
-- `PROJECT_NAME`, `CLUSTER_NAME`, `ARC_RUNNER_NAME`, `APP_NAMESPACE`, `STATE_PARAMETER`
-- `APP_SOURCE_REPOSITORY=aws-containers/retail-store-sample-app`, `APP_SOURCE_REF=main`
+## Destroy workflow
 
-The detailed values and GitHub App permissions are in [setup-guide.md](docs/setup-guide.md).
+The central orchestrator must complete application undeploy before it calls
+`infrastructure-destroy.yml`. The infrastructure workflow then:
 
-## First deployment
+1. Refuses to continue while the configured application namespace exists.
+2. Scales the ARC runner set to zero and waits for active jobs to drain.
+3. Uninstalls the ARC runner scale set and controller.
+4. Runs Terraform destroy for the ephemeral root.
+5. Verifies that owned EKS, EC2, EBS, NAT, EIP and load-balancer resources are gone.
 
-1. Review `config/dev.yaml`, especially region, AZs, CIDRs, Kubernetes/chart versions, repository, and names.
-2. Create two IAM users manually: one bootstrap/infrastructure user and one application user. Do not create their access keys with Terraform.
-3. Put both users' access keys in the `dev` GitHub Environment using the prefixed secret names above.
-4. Run **Bootstrap Persistent Infrastructure** with `bootstrap_backend=true` once. Attach the output infrastructure/application policies to the respective users, then rotate the temporary bootstrap credential if one was used.
-5. Install the GitHub App on this infrastructure repository so ARC can register repository-scoped runners.
-6. Run **EKS Daily Lifecycle** manually with `create`. It resolves the official sample's configured branch to an immutable SHA, then executes the local ARC smoke and application workflows. Verify both complete, then run `destroy`.
+Runner drain fails safely on timeout. It does not force-delete a runner that
+may still be executing application work.
 
-No AWS apply/destroy has been executed from this workspace. Those operations are intentionally left behind protected manual GitHub workflows because they create or delete billable resources.
+## Required GitHub Environment
 
-## Scheduling and cost
+Create a `dev` Environment in this repository.
 
-The resilient weekday schedule provides a retry window every five minutes. Creation is attempted from 08:00 through 08:55 IST (`*/5 8 * * 1-5`, `Asia/Kolkata`); destruction is attempted from 21:00 through 21:55 IST (`*/5 21 * * 1-5`, `Asia/Kolkata`). After the first successful operation, the lifecycle-state guard turns later attempts into successful no-ops: create skips when the environment is already `ONLINE`, and destroy skips when it is already `OFFLINE`. The DynamoDB lease and GitHub concurrency group continue to prevent overlapping mutations. GitHub may still delay or drop an individual schedule event, so the twelve opportunities reduce the chance of missing an operation without claiming exact-time execution. A delayed create is rejected outside 07:30–13:00 IST; a delayed destroy is accepted from 20:30 through 07:29 IST. A schedule marks operation start, not completion.
+Secrets:
 
-The POC uses one NAT gateway and zero idle ARC runners. NAT gateway and EKS control-plane charges remain while the ephemeral environment exists. Set `network.persistent: true` to retain networking, or `create_vpc: false` to use an existing VPC. See [architecture.md](docs/architecture.md) and [deployment-flow.md](docs/deployment-flow.md).
+```text
+INFRA_AWS_ACCESS_KEY_ID
+INFRA_AWS_SECRET_ACCESS_KEY
+GH_APP_PRIVATE_KEY
+```
+
+Variables:
+
+```text
+AWS_REGION=ap-south-1
+AWS_ACCOUNT_ID=588804759102
+TF_STATE_BUCKET=retail-store-tfstate-588804759102-ap-south-1
+APP_AWS_PRINCIPAL_ARN=arn:aws:iam::588804759102:user/retail-store-app-cicd
+GH_APP_ID=6244729
+GH_APP_INSTALLATION_ID=193542256
+ARC_TARGET_REPOSITORY=https://github.com/Honeyshah624/retail-store-app
+```
+
+The GitHub App must have access to `retail-store-app`. Keep the private key in
+GitHub Secrets; never commit the PEM file.
+
+## Terraform state
+
+Migration must continue using the existing bucket and keys:
+
+```text
+s3://retail-store-tfstate-588804759102-ap-south-1/retail-store/dev/persistent/terraform.tfstate
+s3://retail-store-tfstate-588804759102-ap-south-1/retail-store/dev/ephemeral/terraform.tfstate
+```
+
+Do not create a replacement state bucket or change these keys during repository
+migration.
 
 ## Local checks
 
-Install Terraform, `yq` v4, `jq`, ShellCheck, Actionlint, and Trivy before running the full local suite.
+Install Terraform, `yq` v4, `jq` and `rg`, then run:
 
 ```bash
-terraform fmt -check -recursive
+git diff --check
 bash -n scripts/*.sh
-tests/integration/static-acceptance.sh
-terraform -chdir=terraform/environments/dev/persistent init -backend=false
-terraform -chdir=terraform/environments/dev/persistent validate
-terraform -chdir=terraform/environments/dev/ephemeral init -backend=false
-terraform -chdir=terraform/environments/dev/ephemeral validate
+terraform fmt -check -recursive
+bash tests/integration/static-acceptance.sh
 ```
 
-CI additionally runs TFLint, Trivy configuration scanning, ShellCheck, and Actionlint.
-
+Infrastructure workflows create or delete billable AWS resources. During the
+three-repository cutover, keep the old scheduler enabled until all new child
+workflows have passed non-destructive validation. Never enable both schedulers
+at the same time.

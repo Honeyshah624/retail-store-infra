@@ -1,6 +1,7 @@
 # Purpose: Reusable, reviewed Terraform apply/destroy execution for persistent or
 # ephemeral roots.
-# Trigger: workflow_call from bootstrap.yml or eks-lifecycle.yml.
+# Trigger: workflow_call from bootstrap.yml or the infrastructure create/destroy
+# child workflows.
 # Flow: authenticate/verify AWS -> validate config -> generate backend/tfvars ->
 # init/validate -> plan apply or destroy -> apply the saved plan -> summary.
 name: Reusable Terraform
@@ -12,7 +13,6 @@ on:
       environment: { required: true, type: string }
       root: { required: true, type: string }
       config_file: { required: true, type: string }
-      runner_public_cidr: { required: false, type: string, default: "" }
     secrets:
       INFRA_AWS_ACCESS_KEY_ID: { required: true }
       INFRA_AWS_SECRET_ACCESS_KEY: { required: true }
@@ -29,7 +29,6 @@ jobs:
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
       AWS_REGION: ${{ vars.AWS_REGION }}
-      RUNNER_PUBLIC_CIDR: ${{ inputs.runner_public_cidr }}
       APP_AWS_PRINCIPAL_ARN: ${{ vars.APP_AWS_PRINCIPAL_ARN }}
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
@@ -45,6 +44,29 @@ jobs:
           aws-secret-access-key: ${{ secrets.INFRA_AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
           mask-aws-account-id: true
+      - name: Detect current GitHub runner public CIDR
+        if: inputs.root == 'ephemeral'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          runner_ip="$(
+            curl \
+              --fail \
+              --silent \
+              --show-error \
+              --max-time 15 \
+              https://checkip.amazonaws.com |
+            tr -d '[:space:]'
+          )"
+
+          [[ "$runner_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Invalid GitHub runner public IP: $runner_ip" >&2
+            exit 1
+          }
+
+          echo "RUNNER_PUBLIC_CIDR=${runner_ip}/32" >> "$GITHUB_ENV"
+          echo "Current GitHub runner CIDR: ${runner_ip}/32"
       - name: Validate AWS identity
         shell: bash
         run: |

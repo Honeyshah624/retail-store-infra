@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Purpose: Fail fast when an environment configuration is incomplete or unsafe.
-# Called by: .github/workflows/eks-lifecycle.yml guard and
-# .github/workflows/reusable-terraform.yml before Terraform execution.
+# Called by: infrastructure create/destroy and reusable Terraform workflows
+# before Terraform execution.
 # Checks required fields, schema, ARC scaling, endpoint CIDRs, availability zones,
 # subnet counts, and existing-VPC requirements.
 set -euo pipefail

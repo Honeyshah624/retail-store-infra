@@ -1,0 +1,35 @@
+name: Infrastructure Create
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment
+        required: true
+        default: dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: infrastructure-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  terraform_create:
+    uses: ./.github/workflows/reusable-terraform.yml
+    with:
+      operation: apply
+      environment: ${{ inputs.environment }}
+      root: ephemeral
+      config_file: config/${{ inputs.environment }}.yaml
+    secrets: inherit
+
+  arc_create:
+    needs: terraform_create
+    uses: ./.github/workflows/reusable-arc.yml
+    with:
+      operation: install
+      environment: ${{ inputs.environment }}
+      config_file: config/${{ inputs.environment }}.yaml
+    secrets: inherit

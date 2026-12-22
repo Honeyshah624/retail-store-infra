@@ -1,23 +1,42 @@
-# Purpose: Reusable ARC install/uninstall implementation for the lifecycle parent.
-# Trigger: workflow_call from eks-lifecycle.yml.
-# Install: configure EKS access, preserve endpoint CIDRs, install and validate ARC.
-# Uninstall: configure access, drain runners, remove application workloads, and
-# uninstall the runner scale set/controller before Terraform destroys EKS.
+# Purpose: Reusable ARC install/uninstall implementation for infrastructure.
+# Trigger: Called by infrastructure create/destroy workflows.
+#
+# Install flow:
+# Configure EKS access -> install ARC controller and runner scale set ->
+# validate ARC.
+#
+# Uninstall flow:
+# Configure EKS access -> verify application was removed first ->
+# drain ARC runners -> uninstall ARC before Terraform destroys EKS.
+
 name: Reusable ARC Lifecycle
 
 on:
   workflow_call:
     inputs:
-      operation: { required: true, type: string }
-      environment: { required: true, type: string }
-      config_file: { required: true, type: string }
+      operation:
+        required: true
+        type: string
+
+      environment:
+        required: true
+        type: string
+
+      config_file:
+        required: true
+        type: string
+
     secrets:
-      INFRA_AWS_ACCESS_KEY_ID: { required: true }
-      INFRA_AWS_SECRET_ACCESS_KEY: { required: true }
-      GH_APP_PRIVATE_KEY: { required: false }
+      INFRA_AWS_ACCESS_KEY_ID:
+        required: true
+
+      INFRA_AWS_SECRET_ACCESS_KEY:
+        required: true
+
+      GH_APP_PRIVATE_KEY:
+        required: false
 
 permissions:
-  actions: write
   contents: read
 
 jobs:
@@ -25,60 +44,172 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     environment: ${{ inputs.environment }}
+
     env:
       GH_APP_ID: ${{ vars.GH_APP_ID }}
       GH_APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
       GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
-      ARC_GITHUB_CONFIG_URL: https://github.com/${{ github.repository }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPOSITORY: ${{ github.repository }}
+
+      # ARC runners will connect to the application repository.
+      # Repository variable example:
+      # ARC_TARGET_REPOSITORY=https://github.com/Honeyshah624/retail-store-app
+      ARC_GITHUB_CONFIG_URL: ${{ vars.ARC_TARGET_REPOSITORY }}
+
     steps:
-      - uses: actions/checkout@v6
-      - uses: mikefarah/yq@v4.54.3
-      - uses: azure/setup-helm@v4.3.1
-        with: { version: v3.19.0 }
-      - uses: azure/setup-kubectl@v4
-        with: { version: v1.35.0 }
-      - uses: aws-actions/configure-aws-credentials@v6.3.2
+      - name: Checkout infrastructure repository
+        uses: actions/checkout@v6
+
+      - name: Install yq
+        uses: mikefarah/yq@v4.54.3
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4.3.1
+        with:
+          version: v3.19.0
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.35.0
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           aws-access-key-id: ${{ secrets.INFRA_AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.INFRA_AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
+
       - id: cluster
         name: Configure cluster access when present
         shell: bash
         run: |
           set -euo pipefail
-          cluster="$(yq -r '.eks.cluster_name' '${{ inputs.config_file }}')"
-          if aws eks describe-cluster --name "$cluster" >/dev/null 2>&1; then
+
+          config_file="${{ inputs.config_file }}"
+          cluster="$(yq -r '.eks.cluster_name' "$config_file")"
+
+          if cluster_result="$(
+            aws eks describe-cluster \
+              --name "$cluster" \
+              --output json 2>&1
+          )"
+          then
             scripts/wait-eks-updates.sh "$cluster" 900
-            runner_ip="$(curl --fail --silent --show-error --max-time 15 https://checkip.amazonaws.com | tr -d '[:space:]')"
-            [[ "$runner_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid runner public IP" >&2; exit 1; }
+
+            runner_ip="$(
+              curl \
+                --fail \
+                --silent \
+                --show-error \
+                --max-time 15 \
+                https://checkip.amazonaws.com |
+              tr -d '[:space:]'
+            )"
+
+            [[ "$runner_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+              echo "Invalid runner public IP: $runner_ip" >&2
+              exit 1
+            }
+
             runner_cidr="$runner_ip/32"
-            configured_cidrs="$(yq -o=json '.eks.public_access_cidrs // []' '${{ inputs.config_file }}')"
-            desired_cidrs_json="$(jq -cn --argjson configured "$configured_cidrs" --arg runner "$runner_cidr" \
-              '$configured + [$runner] | unique')"
-            desired_cidrs="$(jq -r 'join(",")' <<<"$desired_cidrs_json")"
-            current_cidrs_json="$(aws eks describe-cluster --name "$cluster" \
-              --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output json)"
-            if [[ "$(jq -c 'sort' <<<"$current_cidrs_json")" != "$(jq -c 'sort' <<<"$desired_cidrs_json")" ]]; then
-              aws eks update-cluster-config --name "$cluster" \
-                --resources-vpc-config "endpointPublicAccess=true,publicAccessCidrs=$desired_cidrs" >/dev/null
+
+            configured_cidrs="$(
+              yq -o=json \
+                '.eks.public_access_cidrs // []' \
+                "$config_file"
+            )"
+
+            desired_cidrs_json="$(
+              jq -cn \
+                --argjson configured "$configured_cidrs" \
+                --arg runner "$runner_cidr" \
+                '$configured + [$runner] | unique'
+            )"
+
+            desired_cidrs="$(
+              jq -r 'join(",")' <<<"$desired_cidrs_json"
+            )"
+
+            current_cidrs_json="$(
+              aws eks describe-cluster \
+                --name "$cluster" \
+                --query 'cluster.resourcesVpcConfig.publicAccessCidrs' \
+                --output json
+            )"
+
+            current_sorted="$(
+              jq -c 'sort' <<<"$current_cidrs_json"
+            )"
+
+            desired_sorted="$(
+              jq -c 'sort' <<<"$desired_cidrs_json"
+            )"
+
+            if [[ "$current_sorted" != "$desired_sorted" ]]; then
+              echo "Updating EKS public endpoint CIDRs"
+
+              aws eks update-cluster-config \
+                --name "$cluster" \
+                --resources-vpc-config \
+                "endpointPublicAccess=true,publicAccessCidrs=$desired_cidrs" \
+                >/dev/null
+
               scripts/wait-eks-updates.sh "$cluster" 900
             fi
-            aws eks update-kubeconfig --name "$cluster" --region "${{ vars.AWS_REGION }}"
+
+            aws eks update-kubeconfig \
+              --name "$cluster" \
+              --region "${{ vars.AWS_REGION }}"
+
             echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
+          elif grep -q 'ResourceNotFoundException' <<<"$cluster_result"; then
             echo "exists=false" >> "$GITHUB_OUTPUT"
-            [[ "${{ inputs.operation }}" == uninstall ]] || { echo "Cluster not found" >&2; exit 1; }
+
+            if [[ "${{ inputs.operation }}" != "uninstall" ]]; then
+              echo "EKS cluster not found: $cluster" >&2
+              exit 1
+            fi
+
+            echo "Cluster is already absent; ARC uninstall is not required."
+          else
+            echo "Unable to describe EKS cluster '$cluster':" >&2
+            echo "$cluster_result" >&2
+            exit 1
           fi
+
       - name: Install and validate ARC
         if: inputs.operation == 'install' && steps.cluster.outputs.exists == 'true'
-        run: scripts/install-arc.sh "${{ inputs.config_file }}" && scripts/validate-arc.sh "${{ inputs.config_file }}"
-      - name: Drain, clean workloads, and uninstall ARC
-        if: inputs.operation == 'uninstall' && steps.cluster.outputs.exists == 'true'
+        shell: bash
         run: |
-          scripts/drain-runners.sh "${{ inputs.config_file }}"
-          scripts/cleanup-workloads.sh "${{ inputs.config_file }}"
-          scripts/uninstall-arc.sh "${{ inputs.config_file }}"
+          set -euo pipefail
 
+          scripts/install-arc.sh "${{ inputs.config_file }}"
+          scripts/validate-arc.sh "${{ inputs.config_file }}"
+
+      - name: Verify application removal and uninstall ARC
+        if: inputs.operation == 'uninstall' && steps.cluster.outputs.exists == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          config_file="${{ inputs.config_file }}"
+          app_namespace="$(
+            yq -r '.application.namespace' "$config_file"
+          )"
+
+          namespace_resource="$(
+            kubectl get namespace "$app_namespace" \
+              --ignore-not-found \
+              --output=name
+          )"
+
+          if [[ -n "$namespace_resource" ]]; then
+            echo "Application namespace '$app_namespace' still exists." >&2
+            echo "Run the application undeploy workflow before destroying infrastructure." >&2
+            exit 1
+          fi
+
+          echo "Application namespace is absent. Continuing with ARC removal."
+
+          scripts/drain-runners.sh "$config_file"
+          scripts/uninstall-arc.sh "$config_file"

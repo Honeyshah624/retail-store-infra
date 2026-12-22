@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Purpose: Verify actual AWS cleanup after Terraform destroy before lifecycle
 # state may be marked OFFLINE.
-# Called by: .github/workflows/eks-lifecycle.yml finalize job.
+# Called by: .github/workflows/infrastructure-destroy.yml after Terraform
+# destroy completes.
 # Checks the EKS cluster and tagged ephemeral EC2 instances, EBS volumes, NAT
 # gateways, Elastic IPs, and load balancers, retrying asynchronous AWS cleanup.
 set -euo pipefail
