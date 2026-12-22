@@ -6,8 +6,9 @@
 # validate ARC.
 #
 # Uninstall flow:
-# Configure EKS access -> verify application was removed first ->
-# drain ARC runners -> uninstall ARC before Terraform destroys EKS.
+# Configure EKS access -> verify application resources were removed first ->
+# delete the empty application namespace -> drain ARC runners -> uninstall ARC
+# before Terraform destroys EKS.
 
 name: Reusable ARC Lifecycle
 
@@ -186,7 +187,7 @@ jobs:
           scripts/install-arc.sh "${{ inputs.config_file }}"
           scripts/validate-arc.sh "${{ inputs.config_file }}"
 
-      - name: Verify application removal and uninstall ARC
+      - name: Verify application removal, delete namespace, and uninstall ARC
         if: inputs.operation == 'uninstall' && steps.cluster.outputs.exists == 'true'
         shell: bash
         run: |
@@ -204,12 +205,34 @@ jobs:
           )"
 
           if [[ -n "$namespace_resource" ]]; then
-            echo "Application namespace '$app_namespace' still exists." >&2
-            echo "Run the application undeploy workflow before destroying infrastructure." >&2
-            exit 1
+            remaining_resources="$(
+              {
+                kubectl -n "$app_namespace" get all \
+                  --ignore-not-found \
+                  --output=name
+                kubectl -n "$app_namespace" get ingress,pvc \
+                  --ignore-not-found \
+                  --output=name
+                helm list --namespace "$app_namespace" --short
+              } 2>/dev/null || true
+            )"
+
+            if [[ -n "$remaining_resources" ]]; then
+              echo "Application resources still exist in namespace '$app_namespace'." >&2
+              echo "$remaining_resources" >&2
+              echo "Run the application undeploy workflow before destroying infrastructure." >&2
+              exit 1
+            fi
+
+            echo "Application namespace is empty; deleting it."
+            kubectl delete namespace "$app_namespace" \
+              --wait=true \
+              --timeout=10m
+          else
+            echo "Application namespace is already absent."
           fi
 
-          echo "Application namespace is absent. Continuing with ARC removal."
+          echo "Application removal verified. Continuing with ARC removal."
 
           scripts/drain-runners.sh "$config_file"
           scripts/uninstall-arc.sh "$config_file"

@@ -65,11 +65,14 @@ ARC is configured for the `retail-store-app` repository through the
 The central orchestrator must complete application undeploy before it calls
 `infrastructure-destroy.yml`. The infrastructure workflow then:
 
-1. Refuses to continue while the configured application namespace exists.
-2. Scales the ARC runner set to zero and waits for active jobs to drain.
-3. Uninstalls the ARC runner scale set and controller.
-4. Runs Terraform destroy for the ephemeral root.
-5. Verifies that owned EKS, EC2, EBS, NAT, EIP and load-balancer resources are gone.
+1. Refuses to continue while application workloads, services, ingresses, PVCs,
+   or Helm releases remain in the configured namespace.
+2. Deletes the namespace only after the application undeploy workflow has
+   emptied it.
+3. Scales the ARC runner set to zero and waits for active jobs to drain.
+4. Uninstalls the ARC runner scale set and controller.
+5. Runs Terraform destroy for the ephemeral root.
+6. Verifies that owned EKS, EC2, EBS, NAT, EIP and load-balancer resources are gone.
 
 Runner drain fails safely on timeout. It does not force-delete a runner that
 may still be executing application work.
