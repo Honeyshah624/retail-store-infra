@@ -11,23 +11,24 @@ It does not schedule the daily lifecycle or build/deploy the application.
 
 | Repository | Responsibility |
 |---|---|
-| `retail-store-orchestrator` | Weekday schedule, lifecycle state/lock, cross-repository dispatch and result monitoring |
-| `retail-store-infra` | Terraform, EKS Auto Mode, networking, ECR/IAM policy resources, ARC install/uninstall and destroy verification |
+| `retail-store-orchestrator` | Weekday schedule, cross-repository dispatch and result monitoring |
+| `retail-store-infra` | Terraform, EKS Auto Mode, networking, ECR/IAM policy resources, ARC install/uninstall, destroy verification and the lifecycle state parameter (`ARC_READY`, `DESTROYING`, `OFFLINE`) |
 | `retail-store-app` | Application test/build/push/deploy, smoke test and application undeploy |
 
 Creation order:
 
 ```text
 orchestrator -> infrastructure create -> Terraform apply -> ARC install
-             -> application deploy -> smoke test -> ONLINE
+             -> state ARC_READY -> ARC smoke test -> application deploy
 ```
 
 Destruction order:
 
 ```text
-orchestrator -> stop/wait for application jobs -> application undeploy
-             -> infrastructure destroy -> verify application namespace absent
+orchestrator -> application undeploy -> infrastructure destroy
+             -> state DESTROYING -> verify application namespace empty
              -> drain/uninstall ARC -> Terraform destroy -> verify AWS cleanup
+             -> state OFFLINE
              -> OFFLINE
 ```
 
@@ -127,7 +128,7 @@ terraform fmt -check -recursive
 bash tests/integration/static-acceptance.sh
 ```
 
-Infrastructure workflows create or delete billable AWS resources. During the
-three-repository cutover, keep the old scheduler enabled until all new child
-workflows have passed non-destructive validation. Never enable both schedulers
-at the same time.
+Infrastructure workflows create or delete billable AWS resources. Only
+`retail-store-orchestrator` schedules the lifecycle; the old `Terraform_eks`
+"EKS Daily Lifecycle" workflow is disabled. Never enable both schedulers at the
+same time.
