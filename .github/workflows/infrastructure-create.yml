@@ -1,4 +1,5 @@
 name: Infrastructure Create
+run-name: Infrastructure Create [${{ inputs.request_id || github.run_id }}]
 
 on:
   workflow_dispatch:
@@ -7,6 +8,10 @@ on:
         description: Environment
         required: true
         default: dev
+      request_id:
+        description: Orchestrator request identifier
+        required: false
+        default: manual
 
 permissions:
   contents: read
