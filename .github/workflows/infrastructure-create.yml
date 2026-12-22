@@ -38,3 +38,28 @@ jobs:
       environment: ${{ inputs.environment }}
       config_file: config/${{ inputs.environment }}.yaml
     secrets: inherit
+
+  # The application deploy workflow only accepts ARC_READY, DEPLOYING or ONLINE.
+  # Terraform creates the parameter as OFFLINE and never changes its value.
+  mark_ready:
+    needs: arc_create
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 5
+    steps:
+      - name: Checkout infrastructure repository
+        uses: actions/checkout@v6
+
+      - name: Install yq
+        uses: mikefarah/yq@v4.54.3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          aws-access-key-id: ${{ secrets.INFRA_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INFRA_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Mark environment ARC_READY
+        shell: bash
+        run: scripts/set-lifecycle-state.sh "config/${{ inputs.environment }}.yaml" ARC_READY
